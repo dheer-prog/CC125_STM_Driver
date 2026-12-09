@@ -49,6 +49,8 @@ target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
 # Add sources to executable
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Radio/Cc1125.cpp
+    Frame/FrameBridge.cpp
+    Frame/Fx25Codec.cpp
     Platform/Stm32/Stm32RadioPort.cpp
     App/radio_app.cpp
 )
@@ -58,7 +60,7 @@ target_compile_options(${CMAKE_PROJECT_NAME} PRIVATE -Wall -Wextra -Wpedantic)
 
 # Add include paths
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
-    Radio Platform/Stm32 App
+    Radio Frame Platform/Stm32 App
 )
 
 # Add project symbols (macros)

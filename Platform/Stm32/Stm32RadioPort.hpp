@@ -21,4 +21,8 @@ private:
 };
 }
 extern "C" void radio_board_init(void);
-extern "C" uint32_t radio_take_irq_count(void);
+extern "C" void radio_serial_begin_tx(const uint8_t* bytes, size_t length);
+extern "C" bool radio_serial_tx_complete(void);
+extern "C" void radio_serial_begin_rx(void);
+extern "C" bool radio_serial_take_rx_bit(uint8_t* bit);
+extern "C" void radio_serial_stop(void);

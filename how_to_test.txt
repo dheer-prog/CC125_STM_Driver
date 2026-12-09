@@ -1,0 +1,17 @@
+
+
+For testing STM side use UART via picocom 
+picocom -b 115200 /dev/ttyACM0 (Assuming ACM0 is the port)
+init
+tx 000102030405060708090A0B0C0D0E0F101112
+(tx must start from 0)
+rx
+
+For flashing using openocd
+
+sudo openocd \
+    -f interface/stlink.cfg \
+    -f target/stm32f4x.cfg \
+    -c "program build/CC1125Driver.elf verify reset exit"
+
+Make relevant changes as your config changes.

@@ -77,6 +77,11 @@ public:
     Error readIdentity(Identity& identity);
     Error applyProfile(const Profile& profile);
     Error configurePacket(const PacketConfig& config);
+    // FX.25 direct bitstream mode: no CC1125 preamble/sync/length/FIFO framing.
+    Error configureSynchronousSerial();
+    Error startSerialTransmit();
+    Error startSerialReceive();
+    Error stopSerial();
     // Encodes 2-GFSK values; analog/AGC/IF settings remain profile-specific.
     Error configureModem(const ModemConfig& config, ActualModemConfig& actual);
     Error setFrequencyHz(uint32_t requested, uint32_t& actual);
@@ -112,6 +117,7 @@ private:
     RadioPort& port_;
     State state_{State::Uninitialized};
     bool profileValid_{false}, packetValid_{false}, packetPending_{false};
+    bool serialMode_{false};
     bool faultRx_{false};
     bool temperatureMode_{false}; // SO cannot be trusted as digital ready in analog mode
     uint32_t started_{0}, timeout_{0};
@@ -126,6 +132,7 @@ private:
     Error transaction(uint16_t address, bool read, uint8_t* data, size_t length,
                       bool fifo = false);
     Error command(uint8_t command);
+    Error commandWithoutReady(uint8_t command);
     Error selectReady();
     void deselect();
     Error put(uint16_t address, uint8_t value, bool remember = true);

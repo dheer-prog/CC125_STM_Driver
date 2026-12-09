@@ -2,7 +2,15 @@
 extern "C" void Error_Handler(void);
 namespace {
 SPI_HandleTypeDef radioSpi{};
-volatile uint32_t irqCount=0;
+enum class SerialDirection : uint8_t { Stopped, Tx, Rx };
+volatile SerialDirection serialDirection=SerialDirection::Stopped;
+const uint8_t* serialTxBytes=nullptr;
+volatile uint32_t serialTxBits=0,serialTxIndex=0;
+volatile bool serialTxDone=false;
+volatile bool serialTxLevel=true; // NRZI mark state: one holds level, zero toggles it
+constexpr uint16_t SerialRxRingSize=2048;
+volatile uint8_t serialRxRing[SerialRxRingSize]{};
+volatile uint16_t serialRxHead=0,serialRxTail=0;
 }
 extern "C" void radio_board_init(void) {
     __HAL_RCC_GPIOA_CLK_ENABLE();__HAL_RCC_GPIOB_CLK_ENABLE();__HAL_RCC_GPIOC_CLK_ENABLE();
@@ -15,14 +23,16 @@ extern "C" void radio_board_init(void) {
     gpio.Pin=GPIO_PIN_7;HAL_GPIO_Init(GPIOC,&gpio);
     gpio.Pin=GPIO_PIN_13|GPIO_PIN_14|GPIO_PIN_15;gpio.Mode=GPIO_MODE_AF_PP;
     gpio.Alternate=GPIO_AF5_SPI2;HAL_GPIO_Init(GPIOB,&gpio);
-    gpio.Pin=GPIO_PIN_0;gpio.Mode=GPIO_MODE_IT_RISING_FALLING;gpio.Pull=GPIO_NOPULL;
+    gpio.Pin=GPIO_PIN_0;gpio.Mode=GPIO_MODE_INPUT;gpio.Pull=GPIO_NOPULL;
     HAL_GPIO_Init(GPIOA,&gpio);
-    gpio.Pin=GPIO_PIN_1;gpio.Mode=GPIO_MODE_ANALOG;gpio.Pull=GPIO_NOPULL;
-    HAL_GPIO_Init(GPIOA,&gpio); // Additional wire from CC1125 GPIO1/SO
+    gpio.Pin=GPIO_PIN_1;gpio.Mode=GPIO_MODE_IT_RISING_FALLING;gpio.Pull=GPIO_NOPULL;
+    HAL_GPIO_Init(GPIOA,&gpio); // CC1125 GPIO1 SERIAL_CLK
+    gpio.Pin=GPIO_PIN_0;gpio.Mode=GPIO_MODE_OUTPUT_PP;gpio.Pull=GPIO_NOPULL;
+    gpio.Speed=GPIO_SPEED_FREQ_HIGH;HAL_GPIO_Init(GPIOB,&gpio); // CC1125 GPIO0 serial TX data
     __HAL_RCC_ADC1_CLK_ENABLE();
     HAL_NVIC_SetPriorityGrouping(NVIC_PRIORITYGROUP_4);
     HAL_NVIC_SetPriority(SysTick_IRQn,0,0);
-    HAL_NVIC_SetPriority(EXTI0_IRQn,5,0);HAL_NVIC_EnableIRQ(EXTI0_IRQn);
+    HAL_NVIC_SetPriority(EXTI1_IRQn,5,0);HAL_NVIC_EnableIRQ(EXTI1_IRQn);
     radioSpi.Instance=SPI2;
     radioSpi.Init.Mode=SPI_MODE_MASTER;
     radioSpi.Init.Direction=SPI_DIRECTION_2LINES;
@@ -42,13 +52,57 @@ extern "C" void radio_board_init(void) {
     TIM2->EGR=TIM_EGR_UG;TIM2->SR=0;TIM2->CR1=TIM_CR1_CEN;
 }
 extern "C" void HAL_GPIO_EXTI_Callback(uint16_t pin) {
-    if(pin==GPIO_PIN_0) ++irqCount; // No SPI, logging or blocking work in the ISR
+    if(pin==GPIO_PIN_1) {
+        const bool rising=HAL_GPIO_ReadPin(GPIOA,GPIO_PIN_1)==GPIO_PIN_SET;
+        if(serialDirection==SerialDirection::Tx) {
+            if(!rising) {
+                const uint32_t index=serialTxIndex;
+                const bool bit=index<serialTxBits &&
+                    ((serialTxBytes[index/8]>>(index%8))&1u);
+                if(!bit) serialTxLevel=!serialTxLevel;
+                HAL_GPIO_WritePin(GPIOB,GPIO_PIN_0,serialTxLevel?GPIO_PIN_SET:GPIO_PIN_RESET);
+            } else if(serialTxIndex<serialTxBits && ++serialTxIndex==serialTxBits) {
+                serialTxDone=true;
+                serialDirection=SerialDirection::Stopped;
+            }
+        } else if(serialDirection==SerialDirection::Rx && rising) {
+            const uint16_t next=uint16_t((serialRxHead+1)%SerialRxRingSize);
+            if(next!=serialRxTail) {
+                serialRxRing[serialRxHead]=HAL_GPIO_ReadPin(GPIOA,GPIO_PIN_0)==GPIO_PIN_SET;
+                __DMB();serialRxHead=next;
+            }
+        }
+    }
 }
-extern "C" uint32_t radio_take_irq_count(void) {
+extern "C" void radio_serial_begin_tx(const uint8_t* bytes,size_t length) {
     const auto mask=__get_PRIMASK();__disable_irq();
-    const auto n=irqCount;irqCount=0;
+    serialTxBytes=bytes;serialTxBits=uint32_t(length*8);serialTxIndex=0;
+    serialTxDone=false;serialTxLevel=true;serialDirection=SerialDirection::Tx;
+    HAL_GPIO_WritePin(GPIOB,GPIO_PIN_0,GPIO_PIN_SET); // NRZI mark before the first clock edge
     if(!mask) __enable_irq();
-    return n;
+}
+extern "C" bool radio_serial_tx_complete(void) {
+    const auto mask=__get_PRIMASK();__disable_irq();
+    const bool done=serialTxDone;serialTxDone=false;
+    if(!mask) __enable_irq();
+    return done;
+}
+extern "C" void radio_serial_begin_rx(void) {
+    const auto mask=__get_PRIMASK();__disable_irq();
+    serialRxHead=serialRxTail=0;serialDirection=SerialDirection::Rx;
+    if(!mask) __enable_irq();
+}
+extern "C" bool radio_serial_take_rx_bit(uint8_t* bit) {
+    if(!bit || serialRxTail==serialRxHead) return false;
+    *bit=serialRxRing[serialRxTail];
+    __DMB();serialRxTail=uint16_t((serialRxTail+1)%SerialRxRingSize);
+    return true;
+}
+extern "C" void radio_serial_stop(void) {
+    const auto mask=__get_PRIMASK();__disable_irq();
+    serialDirection=SerialDirection::Stopped;serialTxBytes=nullptr;
+    serialTxBits=serialTxIndex=0;serialTxDone=false;serialRxHead=serialRxTail=0;
+    if(!mask) __enable_irq();
 }
 namespace radio {
 void Stm32RadioPort::select(bool active) {HAL_GPIO_WritePin(GPIOB,GPIO_PIN_12,active?GPIO_PIN_RESET:GPIO_PIN_SET);}
@@ -69,7 +123,9 @@ AnalogResult Stm32RadioPort::readTemperatureMillivolts(float& millivolts) {
         return AnalogResult::Failed;
     GPIO_InitTypeDef gpio{};
     gpio.Pin=GPIO_PIN_14;gpio.Mode=GPIO_MODE_ANALOG;gpio.Pull=GPIO_NOPULL;
-    HAL_GPIO_Init(GPIOB,&gpio); // Disable MISO digital input loading during sampling
+    HAL_GPIO_Init(GPIOB,&gpio); // Disable digital input loading on the shared SO net
+    gpio.Pin=GPIO_PIN_1;gpio.Mode=GPIO_MODE_ANALOG;gpio.Pull=GPIO_NOPULL;
+    HAL_GPIO_Init(GPIOA,&gpio); // Temporarily sample the GPIO1 temperature output
     const uint32_t savedCommon=ADC1_COMMON->CCR;
     ADC1_COMMON->CCR=(savedCommon & ~ADC_CCR_ADCPRE)|ADC_CCR_ADCPRE_0|ADC_CCR_TSVREFE;
     ADC1->CR1=0;ADC1->CR2=0;ADC1->SQR1=0;ADC1->SQR2=0;
@@ -98,8 +154,10 @@ AnalogResult Stm32RadioPort::readTemperatureMillivolts(float& millivolts) {
     uint32_t reference=0,sensor=0;
     const bool success=average(17,reference) && average(1,sensor);
     ADC1->CR2=0;ADC1->SR=0;ADC1_COMMON->CCR=savedCommon;
-    gpio.Mode=GPIO_MODE_AF_PP;gpio.Alternate=GPIO_AF5_SPI2;gpio.Speed=GPIO_SPEED_FREQ_HIGH;
-    HAL_GPIO_Init(GPIOB,&gpio); // Restore MISO on every exit after switching it
+    gpio.Mode=GPIO_MODE_IT_RISING_FALLING;gpio.Pull=GPIO_NOPULL;
+    HAL_GPIO_Init(GPIOA,&gpio); // Restore the serial clock input on every exit
+    gpio.Pin=GPIO_PIN_14;gpio.Mode=GPIO_MODE_AF_PP;gpio.Alternate=GPIO_AF5_SPI2;
+    gpio.Speed=GPIO_SPEED_FREQ_HIGH;HAL_GPIO_Init(GPIOB,&gpio);
     // STM32F411 factory VREFINT sample at VDDA=3.3 V, DS10314 table 75.
     const uint16_t calibration=*reinterpret_cast<const uint16_t*>(0x1FFF7A2AUL);
     if(!success || !reference || !calibration || calibration==0xFFFF) return AnalogResult::Failed;

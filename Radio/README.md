@@ -2,6 +2,8 @@
 
 This folder contains the MCU-independent C++17 driver for the CC1125. The chip implements the RF modulation, demodulation and hardware packet engine; the driver configures those features and moves payload bytes through SPI.
 
+The firmware application now uses the driver's synchronous serial mode for direct FX.25 streams. The packet/FIFO API described below remains available to other clients and host tests, but `App/radio_app.cpp` does not use packet events for FX.25. In synchronous serial mode, GPIO1 supplies the bit clock, GPIO2 supplies RX data, and GPIO0 is the TX data input. See the root README for board wiring and the SmartRF Studio compatibility limitation.
+
 ## Architecture and portability
 
 ```text
@@ -176,7 +178,7 @@ After raw mutations, reset/reapply the profile and packet settings before normal
 | `event_` | One pending completion/error notification |
 | `statistics_` | Lifetime software counters |
 
-There is no driver TX software queue and no dynamic payload allocation. The TX payload is copied into the radio FIFO before `startTransmit()` returns, so the caller may reuse that input buffer afterwards. RX holds one unread packet. Profile register values are copied/snapshotted, so the caller need not retain the original profile array after successful loading.
+There is no driver TX software queue and no dynamic payload allocation. In packet mode, the TX payload is copied into the radio FIFO before `startTransmit()` returns. The synchronous serial API instead clocks caller-provided bits through the GPIO interface; its input buffer must remain valid until the application reports serial TX completion. RX packet mode holds one unread packet. Profile register values are copied/snapshotted, so the caller need not retain the original profile array after successful loading.
 
 ## Private helper functions
 
@@ -240,7 +242,7 @@ if (error == radio::Error::Ok) {
 
 For calibration, record the measured sensor voltage at a known temperature. Supply a `TemperatureCalibration` with that reference pair, a slope in mV/C, and `calibrated=true`. A second measured point gives slope `(V2-V1)/(T2-T1)`. The conversion is `T = referenceCelsius + (V-referenceMillivolts)/millivoltsPerCelsius`. Defaults are TI's typical values at 3 V radio supply; they are not a per-device calibration. Keep calibration and measurement supply conditions consistent.
 
-No ADC service was made mandatory: older ports still compile and return Unsupported for temperature. The STM32 adapter uses PA1/ADC1_IN1, additionally wired to the radio GPIO1/SO net. Consult the project README for wiring. This pin is an ADC input, while the existing PB14 is SPI **MISO input**; the MCU does not drive either pin onto the radio output.
+No ADC service was made mandatory: older ports still compile and return Unsupported for temperature. The STM32 adapter uses PA1/ADC1_IN1, wired to the radio GPIO1/SO net. In direct serial mode this net carries the bit clock and PA1 is an EXTI input; while idle it is temporarily switched to analog input for temperature sampling. PB14 is SPI MISO on the same shared signal. The MCU does not drive either pin onto the radio output.
 
 The driver saves all four modified registers, keeps temporary writes out of its configuration cache, and reads them back after restoration. It returns Busy during sleep, TX/RX or pending packet/event ownership. ADC failure returns Adc after restoration. Non-finite/out-of-range measurements return InvalidTemperature. Restoration failure returns RecoveryFailed and invalidates managed operation until reinitialization. A successful read leaves the radio in IDLE without generating a packet event. Temperature measurement is not part of packet acquisition and does not run automatically.
 

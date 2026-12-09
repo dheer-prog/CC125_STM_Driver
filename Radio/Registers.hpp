@@ -153,6 +153,7 @@ constexpr uint16_t PHASE_ADJUST = 0x2F8E;
 constexpr uint16_t PARTNUMBER = 0x2F8F;
 constexpr uint16_t PARTVERSION = 0x2F90;
 constexpr uint16_t SERIAL_STATUS = 0x2F91;
+constexpr uint8_t SERIAL_STATUS_IOC_SYNC_PINS_EN = 0x08;
 constexpr uint16_t MODEM_STATUS1 = 0x2F92;
 constexpr uint16_t MODEM_STATUS0 = 0x2F93;
 constexpr uint16_t MARC_STATUS1 = 0x2F94;

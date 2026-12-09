@@ -76,6 +76,16 @@ Error Cc1125::command(uint8_t cmd) {
     deselect();
     return e;
 }
+Error Cc1125::commandWithoutReady(uint8_t cmd) {
+    // In blind synchronous mode GPIO1 is the continuously toggling serial
+    // clock, so SO cannot be used as the usual CHIP_RDYn indication.
+    port_.select(true);
+    port_.delayUs(10);
+    uint8_t status = 0;
+    const bool ok = port_.transfer(&cmd, &status, 1, 20);
+    deselect();
+    return ok ? Error::Ok : Error::Spi;
+}
 Error Cc1125::readRegister(uint16_t a, uint8_t& v) {
     if (state_ == State::Sleeping) return Error::Busy; // SPI would wake the chip
     return transaction(a,true,&v,1);
@@ -104,14 +114,14 @@ Error Cc1125::writeRegister(uint16_t a,uint8_t v) {
     auto e=configurationAllowed();
     if (e!=Error::Ok) return e;
     if (!registerAddress(a)) return Error::InvalidArgument;
-    profileValid_=packetValid_=false;
+    profileValid_=packetValid_=serialMode_=false;
     return put(a,v,false);
 }
 Error Cc1125::strobe(uint8_t cmd) {
     auto e=configurationAllowed();
     if (e!=Error::Ok) return e;
     if (cmd<0x30 || cmd>0x3D) return Error::InvalidArgument;
-    profileValid_=packetValid_=false;
+    profileValid_=packetValid_=serialMode_=false;
     e=command(cmd);
     state_=State::Fault; // Hardware state now under diagnostic ownership
     return e;
@@ -153,7 +163,7 @@ Error Cc1125::reset() {
     if (port_.hasResetPin()) { port_.resetPin(true); port_.delayUs(1000); port_.resetPin(false); }
     port_.delayUs(1000);
     state_=State::Idle;
-    profileValid_=packetValid_=packetPending_=faultRx_=false;
+    profileValid_=packetValid_=packetPending_=faultRx_=serialMode_=false;
     event_={}; cached_.fill(false);
     auto e=command(SRES);
     if(e==Error::Ok) temperatureMode_=false;
@@ -178,7 +188,7 @@ Error Cc1125::applyProfile(const Profile& p) {
     if(!p.registers || !p.count || p.oscillatorHz<32000000 || p.oscillatorHz>44000000 ||
        p.minFrequencyHz>p.maxFrequencyHz) return Error::InvalidArgument;
     for(size_t i=0;i<p.count;++i) if(cacheIndex(p.registers[i].address)<0) return Error::InvalidArgument;
-    profileValid_=packetValid_=false;
+    profileValid_=packetValid_=serialMode_=false;
     // Reset makes sparse SmartRF exports deterministic rather than inheriting an old profile.
     e=command(SRES);
     if(e==Error::Ok) e=waitIdle();
@@ -213,7 +223,7 @@ Error Cc1125::configurePacket(const PacketConfig& c) {
     if(!c.maxPayload || c.maxPayload>MaxPayload || c.preamblePattern>3 || c.addressMode>3 ||
        c.syncBytes<2 || c.syncBytes>4 || uint8_t(c.crc)>2 || uint8_t(c.lengthMode)>1)
         return Error::InvalidArgument;
-    packetValid_=false;
+    packetValid_=false; serialMode_=false;
     const RegisterValue values[]{
         {reg::PREAMBLE_CFG1,uint8_t(preambleCode*4+c.preamblePattern)},
         {reg::SYNC3,uint8_t(c.syncWord>>24)},{reg::SYNC2,uint8_t(c.syncWord>>16)},
@@ -234,6 +244,57 @@ Error Cc1125::configurePacket(const PacketConfig& c) {
     if(e!=Error::Ok) return configFailure(e);
     packet_=c; packetValid_=true;
     return Error::Ok;
+}
+Error Cc1125::configureSynchronousSerial() {
+    auto e=configurationAllowed();
+    if(e!=Error::Ok) return e;
+    if(!profileValid_) return Error::NotConfigured;
+    packetValid_=false; serialMode_=false;
+    // CC1125 synchronous serial mode, blind receive: the MCU supplies the
+    // FX.25 flags/tag and searches the received bitstream for the tag.
+    if(e==Error::Ok) e=modify(reg::PKT_CFG2,0x03,0x01);
+    if(e==Error::Ok) e=modify(reg::MDMCFG1,0x40,0x00); // FIFO_EN=0
+    if(e==Error::Ok) e=modify(reg::MDMCFG0,0x40,0x00); // TRANSPARENT_MODE_EN=0
+    if(e==Error::Ok) e=modify(reg::SYNC_CFG0,0x07,0x00); // blind mode
+    if(e==Error::Ok) e=modify(reg::PREAMBLE_CFG1,0xFC,0x00); // preamble is software data
+    if(e==Error::Ok) e=modify(reg::TOC_CFG,0xC0,0x40); // blind-mode timing recovery, <2% offset
+    if(e==Error::Ok) e=put(reg::IOCFG1,0x30); // Keep shared SO/GPIO1 high-Z while idle/SPI is used
+    if(e==Error::Ok) e=put(reg::IOCFG2,0x09); // GPIO2 = SERIAL_RX
+    if(e==Error::Ok) e=put(reg::IOCFG0,0x30); // GPIO0 = HIGHZ, TX input is automatic
+    if(e!=Error::Ok) return configFailure(e);
+    serialMode_=true;
+    return Error::Ok;
+}
+Error Cc1125::startSerialTransmit() {
+    if(!serialMode_ || !profileValid_) return Error::NotConfigured;
+    if(state_!=State::Idle || event_.kind!=EventKind::None) return Error::Busy;
+    auto e=put(reg::IOCFG1,0x30); // Restore ordinary SO readiness before setup writes
+    if(e==Error::Ok) e=modify(reg::SERIAL_STATUS,reg::SERIAL_STATUS_IOC_SYNC_PINS_EN,
+                              reg::SERIAL_STATUS_IOC_SYNC_PINS_EN);
+    if(e==Error::Ok) e=put(reg::IOCFG1,0x08); // GPIO1 = SERIAL_CLK
+    if(e==Error::Ok) e=command(STX);
+    if(e==Error::Ok) state_=State::Transmitting;
+    else state_=State::Fault;
+    return e;
+}
+Error Cc1125::startSerialReceive() {
+    if(!serialMode_ || !profileValid_) return Error::NotConfigured;
+    if(state_!=State::Idle || event_.kind!=EventKind::None) return Error::Busy;
+    auto e=put(reg::IOCFG1,0x30);
+    if(e==Error::Ok) e=modify(reg::SERIAL_STATUS,reg::SERIAL_STATUS_IOC_SYNC_PINS_EN,0);
+    if(e==Error::Ok) e=put(reg::IOCFG1,0x08); // GPIO1 = SERIAL_CLK
+    if(e==Error::Ok) e=command(SRX);
+    if(e==Error::Ok) state_=State::Receiving;
+    else state_=State::Fault;
+    return e;
+}
+Error Cc1125::stopSerial() {
+    if(!serialMode_) return Error::NotConfigured;
+    if(state_!=State::Receiving && state_!=State::Transmitting) return Error::Busy;
+    auto e=commandWithoutReady(SIDLE);
+    if(e==Error::Ok) e=put(reg::IOCFG1,0x30); // Stop the clock pin before later SPI access
+    state_=e==Error::Ok?State::Idle:State::Fault;
+    return e;
 }
 Error Cc1125::configureModem(const ModemConfig& c, ActualModemConfig& actual) {
     auto e=configurationAllowed();
@@ -521,6 +582,8 @@ Error Cc1125::fail(Error error) {
 Error Cc1125::cancel() {
     if(state_==State::Sleeping) return Error::Busy;
     if(state_==State::Uninitialized || state_==State::Fault) return Error::NotConfigured;
+    if(serialMode_ && (state_==State::Receiving || state_==State::Transmitting))
+        return stopSerial();
     auto e=flush();
     if(e!=Error::Ok) return fail(e);
     if(faultRx_) {e=restore();if(e!=Error::Ok) return fail(e);}
@@ -529,7 +592,8 @@ Error Cc1125::cancel() {
 Error Cc1125::stopReceive() {return state_==State::Receiving?cancel():Error::Busy;}
 Error Cc1125::idle() {return cancel();}
 Error Cc1125::sleep() {
-    auto e=operationAllowed();if(e!=Error::Ok) return e;
+    auto e=configurationAllowed();if(e!=Error::Ok) return e;
+    if(!profileValid_ || (!packetValid_ && !serialMode_)) return Error::NotConfigured;
     e=command(SPWD);
     if(e==Error::Ok) state_=State::Sleeping;
     return e;

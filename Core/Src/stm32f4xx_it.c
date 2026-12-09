@@ -201,9 +201,9 @@ void SysTick_Handler(void)
 
 /* USER CODE BEGIN 1 */
 /* USER CODE END 1 */
-void EXTI0_IRQHandler(void)
+void EXTI1_IRQHandler(void)
 {
-  HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_0);
+  HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_1);
 }
 void USART2_IRQHandler(void)
 {
