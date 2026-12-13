@@ -21,7 +21,7 @@ volatile bool uartOverflow=false;
 radio::Stm32RadioPort port(false); // RESET_N not assumed connected
 radio::Cc1125 chip(port);
 frame::fx25::StreamDecoder fx25Stream;
-enum class Mode { Idle, Rx, Burst, Ping, Pong };
+enum class Mode { Idle, Rx, RawRx, RawTx, Burst, Ping, Pong };
 Mode mode=Mode::Idle;
 char line[300]{};
 size_t lineLength=0;
@@ -35,7 +35,13 @@ bool waitingReply=false;
 uint32_t acknowledged=0,replyTimeouts=0,unexpectedReplies=0;
 uint32_t replyStarted=0;
 uint32_t serialTxCount=0,serialRxCount=0,fx25DecodeErrors=0;
+uint32_t rxSessionBits=0,rxSessionTransitions=0,rxSessionBlocks=0;
+uint32_t rxSessionBadBlocks=0,rxSessionPayloads=0,rxTagBaseline=0,rxDebugTick=0;
 bool rxLastLevel=true;
+uint8_t rawRxByte=0,rawRxBits=0;
+uint8_t rawRxCapture[2048]{};
+size_t rawRxSize=0,rawRxWrite=0;
+bool rawRxOverflow=false;
 
 void log(const char* format,...) {
     char buffer[384];va_list args;va_start(args,format);
@@ -51,28 +57,107 @@ void packetLog(const char* label,const uint8_t* data,size_t length) {
     for(size_t i=0;i<length;++i) {hex[2*i]=digits[data[i]>>4];hex[2*i+1]=digits[data[i]&15];}
     log("%s len=%u HEX=%s\r\n",label,unsigned(length),hex);
 }
+void flushRawRx() {
+    size_t at=0;
+    const size_t start=rawRxOverflow?rawRxWrite:0;
+    uint8_t chunk[radio::Cc1125::MaxPayload]{};
+    while(at<rawRxSize) {
+        const size_t count=(rawRxSize-at)<sizeof(chunk)?rawRxSize-at:sizeof(chunk);
+        for(size_t i=0;i<count;++i) chunk[i]=rawRxCapture[(start+at+i)%sizeof(rawRxCapture)];
+        packetLog("RAW RX",chunk,count);
+        at+=count;
+    }
+    if(rawRxOverflow) log("RAW RX ring wrapped; output contains the most recent bytes\r\n");
+    rawRxSize=rawRxWrite=0;rawRxOverflow=false;
+}
+
+// Raw mode bypasses FX.25/AX.25. Reconstruct the same LSB-first octets that
+// radio_serial_begin_tx() sends. RX has no framing, so the capture must begin
+// before the first bit and byte alignment is relative to rx_raw start.
+void consumeRawRxBit(bool decodedBit) {
+    if(decodedBit) rawRxByte |= uint8_t(1u << rawRxBits);
+    if(++rawRxBits == 8) {
+        if(rawRxSize<sizeof(rawRxCapture)) {
+            rawRxCapture[rawRxSize++]=rawRxByte;
+            if(rawRxSize==sizeof(rawRxCapture)) rawRxWrite=0;
+        } else {
+            rawRxCapture[rawRxWrite]=rawRxByte;
+            rawRxWrite=(rawRxWrite+1)%sizeof(rawRxCapture);
+            rawRxOverflow=true;
+        }
+        rawRxByte = rawRxBits = 0;
+    }
+}
 radio::Error loadProfile(const radio::Profile& p) {
     radio_serial_stop();fx25Stream.reset();
     mode=Mode::Idle;waitingReply=false;
     auto e=chip.reset();
-    if(e==radio::Error::Ok) e=chip.applyProfile(p);
-    if(e==radio::Error::Ok) e=chip.calibrate();
-    if(e==radio::Error::Ok) e=chip.configureSynchronousSerial();
+    if(e!=radio::Error::Ok) {status("init/reset",e);return e;}
+    e=chip.applyProfile(p);
+    if(e!=radio::Error::Ok) {status("init/profile",e);return e;}
+    e=chip.calibrate();
+    if(e!=radio::Error::Ok) {status("init/calibration",e);return e;}
+    e=chip.configureSynchronousSerial();
+    if(e!=radio::Error::Ok) status("init/serial",e);
     return e;
 }
 void help() {
     log("Commands (newline terminated):\r\n"
-        "help | init | status | temp | rx | stop | tx <hex payload> | send19\r\n"
+        "help | init | status | serialtest | temp | rx | rx_raw | stop | tx <hex payload> | tx_raw <hex bytes> | send19\r\n"
         "freq <Hz> | modem <bps> <deviationHz> <bandwidthHz> | power <0..63>\r\n"
         "profile <user|1k2|50k> | sleep | wake | burst <count> | ping <count> | pong\r\n"
-        "FX.25 uses software flags/tag/RS-64 with direct CC1125 serial mode.\r\n");
+        "tx/rx use FX.25; tx_raw/rx_raw bypass FX.25 and AX.25 processing.\r\n");
 }
 radio::Error startSerialRx() {
     rxLastLevel=true; // NRZI idle/mark reference; stream search tolerates startup phase.
+    rxSessionBits=rxSessionTransitions=rxSessionBlocks=0;
+    rxSessionBadBlocks=rxSessionPayloads=0;
+    rxTagBaseline=fx25Stream.tagMatches();
+    rxDebugTick=HAL_GetTick();
     radio_serial_begin_rx();
     const auto e=chip.startSerialReceive();
     if(e!=radio::Error::Ok) radio_serial_stop();
     return e;
+}
+void testSerialPins() {
+    if(mode!=Mode::Idle || chip.getState()!=radio::State::Idle) {
+        log("Use stop and wait for IDLE before serialtest\r\n");return;
+    }
+    radio_serial_stop();
+    // Test the CC1125-to-MCU wires without RF: GPIO2 drives PA0 low/high,
+    // then GPIO1 outputs its internal 32 kHz clock and EXTI1 counts PA1 edges.
+    uint8_t worCfg0=0;
+    auto e=chip.readRegister(radio::reg::WOR_CFG0,worCfg0);
+    if(e==radio::Error::Ok)
+        e=chip.writeRegister(radio::reg::WOR_CFG0,uint8_t(worCfg0&~0x01u)); // RC_PD=0
+    if(e==radio::Error::Ok)
+        e=chip.writeRegister(radio::reg::IOCFG2,0x33); // HW0
+    bool dataLow=false,dataHigh=false;
+    if(e==radio::Error::Ok) {
+        HAL_Delay(2);
+        dataLow=HAL_GPIO_ReadPin(GPIOA,GPIO_PIN_0)==GPIO_PIN_RESET;
+        e=chip.writeRegister(radio::reg::IOCFG2,0x73); // inverted HW0 = HW1
+    }
+    if(e==radio::Error::Ok) {
+        HAL_Delay(2);
+        dataHigh=HAL_GPIO_ReadPin(GPIOA,GPIO_PIN_0)==GPIO_PIN_SET;
+        // Configure clock last: GPIO1/SO is also SPI MISO, so perform no more
+        // SPI accesses until the test is over and the radio is reset below.
+        e=chip.writeRegister(radio::reg::IOCFG1,0x36); // CLOCK_32K
+    }
+    uint32_t clockEdges=0;
+    if(e==radio::Error::Ok) {
+        radio_serial_begin_clock_test();
+        HAL_Delay(100);
+        clockEdges=radio_serial_clock_test_edges();
+        radio_serial_stop();
+    }
+    const auto restore=loadProfile(radio::profiles::user);
+    log("serialtest GPIO2->PA0: low=%s high=%s; GPIO1->PA1 rising edges/100ms=%lu\r\n",
+        dataLow?"PASS":"FAIL",dataHigh?"PASS":"FAIL",(unsigned long)clockEdges);
+    status("serialtest setup",e);
+    status("serialtest restore",restore);
+    log("Expected: PA0 low/high PASS and about 3200-4000 PA1 edges; tests wires/EXTI, not RF reception.\r\n");
 }
 radio::Error stopSerial() {
     const auto state=chip.getState();
@@ -95,6 +180,18 @@ void sendPayload(const uint8_t* data,size_t size) {
     const auto e=chip.startSerialTransmit();
     if(e!=radio::Error::Ok) {radio_serial_stop();status("TX",e);}
 }
+void sendRaw(const uint8_t* data,size_t size) {
+    if(!data || !size || size>sizeof(sentRadio)) {
+        log("Raw TX size must be 1..%u bytes\r\n",unsigned(sizeof(sentRadio)));return;
+    }
+    if(chip.getState()!=radio::State::Idle) {log("Radio busy; stop RX first\r\n");return;}
+    std::memcpy(sentRadio,data,size);sentRadioLength=size;
+    packetLog("RAW TX stream",sentRadio,sentRadioLength);
+    radio_serial_begin_tx(sentRadio,sentRadioLength);
+    const auto e=chip.startSerialTransmit();
+    if(e!=radio::Error::Ok) {radio_serial_stop();status("RAW TX",e);return;}
+    mode=Mode::RawTx;
+}
 int hexNibble(char c) {
     if(c>='0' && c<='9') return c-'0';
     if(c>='a' && c<='f') return c-'a'+10;
@@ -116,15 +213,31 @@ void command(char* text) {
     if(!std::strcmp(name,"help")) {help();return;}
     if(!std::strcmp(name,"status")) {
         const auto& s=chip.getStatistics();
-        log("state=%u FX25 serial; TX=%lu RX=%lu FEC/FCS decode errors=%lu\r\n",unsigned(chip.getState()),
+        const char* path=(mode==Mode::RawRx || mode==Mode::RawTx)?"RAW serial":
+                         (mode==Mode::Rx || mode==Mode::Ping || mode==Mode::Pong)?"FX.25 serial":"idle";
+        log("state=%u mode=%s; TX=%lu RX=%lu FEC/FCS decode errors=%lu\r\n",unsigned(chip.getState()),path,
             (unsigned long)serialTxCount,(unsigned long)serialRxCount,(unsigned long)fx25DecodeErrors);
         log("driver TX=%lu RX=%lu timeout=%lu recoveries=%lu\r\n",
             (unsigned long)s.txPackets,(unsigned long)s.rxPackets,
             (unsigned long)s.timeouts,(unsigned long)s.recoveries);
+        log("RX path bits=%lu edges=%lu tags=%lu blocks=%lu bad=%lu payloads=%lu\r\n",
+            (unsigned long)rxSessionBits,(unsigned long)rxSessionTransitions,
+            (unsigned long)(fx25Stream.tagMatches()-rxTagBaseline),
+            (unsigned long)rxSessionBlocks,(unsigned long)rxSessionBadBlocks,
+            (unsigned long)rxSessionPayloads);
         log("ping ACK=%lu replyTimeout=%lu unexpected=%lu\r\n",(unsigned long)acknowledged,
             (unsigned long)replyTimeouts,(unsigned long)unexpectedReplies);return;
     }
-    if(!std::strcmp(name,"stop")) {mode=Mode::Idle;waitingReply=false;fx25Stream.reset();status("stop",stopSerial());return;}
+    if(!std::strcmp(name,"serialtest")) {testSerialPins();return;}
+    if(!std::strcmp(name,"stop")) {
+        const bool dumpRaw=mode==Mode::RawRx;
+        rawRxByte=rawRxBits=0;
+        mode=Mode::Idle;waitingReply=false;fx25Stream.reset();
+        const auto e=stopSerial();
+        if(dumpRaw) flushRawRx();
+        else {rawRxSize=rawRxWrite=0;rawRxOverflow=false;}
+        status("stop",e);return;
+    }
     if(!std::strcmp(name,"init")) {
         if(!frame::set_addr("NOCALL",0)) {log("AX.25 default source address setup failed\r\n");return;}
         status("init",loadProfile(radio::profiles::user));return;
@@ -137,11 +250,13 @@ void command(char* text) {
         } else log("Use profile user, profile 1k2 or profile 50k\r\n");
         return;
     }
-    if(!std::strcmp(name,"rx") || !std::strcmp(name,"pong")) {
+    if(!std::strcmp(name,"rx") || !std::strcmp(name,"rx_raw") || !std::strcmp(name,"pong")) {
         if(chip.getState()!=radio::State::Idle) {log("Stop radio first\r\n");return;}
         fx25Stream.reset();
+        rawRxByte=rawRxBits=0;rawRxSize=rawRxWrite=0;rawRxOverflow=false;
         const auto e=startSerialRx();
-        if(e==radio::Error::Ok) mode=!std::strcmp(name,"rx")?Mode::Rx:Mode::Pong;
+        if(e==radio::Error::Ok) mode=!std::strcmp(name,"rx")?Mode::Rx:
+            !std::strcmp(name,"rx_raw")?Mode::RawRx:Mode::Pong;
         status(name,e);return;
     }
     if(!std::strcmp(name,"sleep")) {status(name,chip.sleep());return;}
@@ -174,6 +289,19 @@ void command(char* text) {
             if(h<0 || l<0) {log("Invalid hex\r\n");return;} bytes[i]=uint8_t(h*16+l);
         }
         sendPayload(bytes,n/2);return;
+    }
+    if(!std::strcmp(name,"tx_raw")) {
+        const size_t n=a?std::strlen(a):0;
+        if(!n || n%2 || n>sizeof(sentRadio)*2 || b) {
+            log("Use tx_raw followed by 1..%u bytes of contiguous hex\r\n",unsigned(sizeof(sentRadio)));return;
+        }
+        uint8_t bytes[radio::Cc1125::MaxPayload]{};
+        for(size_t i=0;i<n/2;++i) {
+            const int h=hexNibble(a[2*i]),l=hexNibble(a[2*i+1]);
+            if(h<0 || l<0) {log("Invalid hex\r\n");return;}
+            bytes[i]=uint8_t(h*16+l);
+        }
+        sendRaw(bytes,n/2);return;
     }
     if(!std::strcmp(name,"send19")) {
         uint8_t bytes[19];for(uint8_t i=0;i<19;++i) bytes[i]=i;
@@ -210,7 +338,7 @@ extern "C" void radio_app_init(void) {
     radio_board_init();
     HAL_NVIC_SetPriority(USART2_IRQn,6,0);HAL_NVIC_EnableIRQ(USART2_IRQn);
     HAL_UART_Receive_IT(&huart2,&uartByte,1);
-    log("\r\nCC1125 F411RE FX.25 serial console, 115200 8N1\r\n");
+    log("\r\nCC1125 F411RE serial console, 115200 8N1\r\n");
     // Change this default local/source callsign and SSID when assigning this node an AX.25 address.
     if(frame::set_addr("NOCALL",0)) log("AX.25 default source address set to NOCALL-0\r\n");
     else log("AX.25 default source address setup failed\r\n");
@@ -227,17 +355,28 @@ extern "C" void radio_app_process(void) {
     unsigned consumed=0;
     while(consumed++<512 && radio_serial_take_rx_bit(&bit)) {
         const bool level=bit!=0;
+        ++rxSessionBits;
+        if(level!=rxLastLevel) ++rxSessionTransitions;
         const bool decoded=level==rxLastLevel; // NRZI: no transition is one, transition is zero.
         rxLastLevel=level;
+
+        // Raw RX is a separate path: no FX.25 tag search, RS decoding or AX.25.
+        if(mode==Mode::RawRx) {
+            consumeRawRxBit(decoded);
+            continue;
+        }
+
         if(!fx25Stream.pushBit(decoded,block)) continue;
+        ++rxSessionBlocks;
         uint8_t recovered[frame::fx25::BlockBytes]{};
         std::memcpy(recovered,block,sizeof(block));
         frame::AX_payload payload{};
         if(!frame::decode(recovered,sizeof(recovered),payload)) {
-            ++fx25DecodeErrors;log("FX.25 block rejected: RS/AX.25 FCS/frame check failed\r\n");
+            ++fx25DecodeErrors;++rxSessionBadBlocks;
+            log("FX.25 block rejected: RS/AX.25 FCS/frame check failed\r\n");
             continue;
         }
-        ++serialRxCount;
+        ++serialRxCount;++rxSessionPayloads;
         packetLog("RX AX.25 payload",payload.actual_bytes,payload.cap);
         if(mode==Mode::Pong) {
             status("stop RX",stopSerial());
@@ -250,12 +389,26 @@ extern "C" void radio_app_process(void) {
         }
     }
 
+    if(mode!=Mode::RawRx && chip.getState()==radio::State::Receiving &&
+       uint32_t(now-rxDebugTick)>=1000) {
+        rxDebugTick=now;
+        log("RX path bits=%lu edges=%lu tags=%lu blocks=%lu bad=%lu payloads=%lu\r\n",
+            (unsigned long)rxSessionBits,(unsigned long)rxSessionTransitions,
+            (unsigned long)(fx25Stream.tagMatches()-rxTagBaseline),
+            (unsigned long)rxSessionBlocks,(unsigned long)rxSessionBadBlocks,
+            (unsigned long)rxSessionPayloads);
+    }
+
     if(radio_serial_tx_complete()) {
-        ++serialTxCount;packetLog("FX.25 TX complete",sentRadio,sentRadioLength);
+        ++serialTxCount;
+        packetLog(mode==Mode::RawTx ? "RAW TX complete" : "FX.25 TX complete",
+                  sentRadio,sentRadioLength);
         HAL_GPIO_TogglePin(GPIOA,GPIO_PIN_5);
         const auto e=stopSerial();
         if(e!=radio::Error::Ok) status("stop TX",e);
-        if(mode==Mode::Ping) {
+        if(mode==Mode::RawTx) {
+            mode=Mode::Idle;
+        } else if(mode==Mode::Ping) {
             waitingReply=true;replyStarted=HAL_GetTick();
             status("wait ACK",startSerialRx());
         } else if(mode==Mode::Pong) status("listen",startSerialRx());

@@ -309,6 +309,7 @@ bool StreamDecoder::pushBit(bool value, uint8_t block[BlockBytes]) {
     // Standard FX.25 tag correlation accepts up to 15 bit errors.
     if (errors > 15) return false;
 
+    ++tagMatches_;
     std::memset(block_, 0, sizeof(block_));
     std::memcpy(block_, tag, TagBytes);
     collecting_ = true;

@@ -21,11 +21,13 @@ class StreamDecoder {
 public:
     void reset();
     bool pushBit(bool bit, uint8_t block[BlockBytes]);
+    uint32_t tagMatches() const { return tagMatches_; }
 private:
     uint64_t window_{0};
     size_t seen_{0};
     size_t codeBits_{0};
     bool collecting_{false};
+    uint32_t tagMatches_{0};
     uint8_t block_[BlockBytes]{};
 };
 

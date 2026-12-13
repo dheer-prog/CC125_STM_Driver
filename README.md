@@ -34,9 +34,77 @@ This is 110 bytes before NRZI line coding. All stream octets are serialized leas
 
 The selected CC1125 profile is 1.2 kbit/s 2-GFSK, approximately 4 kHz deviation and 15.625 kHz RX bandwidth, around 869.225 MHz. Synchronous serial mode supports binary modulation formats such as 2-GFSK. Both radios must use matching carrier, rate, deviation, bandwidth, NRZI convention, and RF settings. The firmware uses blind serial mode and four preamble flags; CC1125 timing recovery is configured for under 2% symbol-rate offset.
 
-**SmartRF Studio packet TX is not a direct FX.25 peer.** Packet mode adds its own sync/length handling and cannot emit the 64-bit FX.25 tag as this raw serial stream. Use a second FX.25-capable modem or matching firmware on another CC1125/STM32. SmartRF Studio is still useful for matching RF carrier/modulation settings and observing RF activity.
+### Using the stream with SmartRF Studio
+
+SmartRF Studio's **Packet TX / Packet RX screens cannot send or receive this exact stream by pasting hex**. Those screens use the CC1125 packet handler, which adds or expects packet synchronization and packet fields. This firmware instead uses synchronous serial mode and puts each FX.25 byte on the serial data pins. SmartRF Studio exposes register access and radio test functions; it does not provide a pasteable arbitrary synchronous-serial bitstream view. TI describes its supported test functions in the [SmartRF Studio Device Control Panel documentation](https://software-dl.ti.com/lprf/smartrftm_studio/docs/help/html/devicecontrol.html), and documents synchronous serial mode and GPIO timing in the [CC112x User's Guide, section 8.7.1](https://www.ti.com/lit/ug/swru295e/swru295e.pdf).
+
+For a practical FX.25 test, use the script below to generate/decode bytes and use this STM32 firmware's `tx_raw` / `rx_raw` commands to put/capture the stream. SmartRF Studio can configure a second CC1125's RF parameters, but matching 2-GFSK settings alone does not make Packet TX/RX compatible. A SmartRF-controlled CC1125 can act as a synchronous-serial peer only with an external bitstream source/sink wired to its serial data and clock pins; configure synchronous serial mode, not Packet TX/RX. The external source must NRZI-encode outgoing bits, and the sink must capture and NRZI-decode them. Studio's Packet RX window will not display these raw bytes.
+
+**Copy/paste workflow using this firmware:**
+
+1. Build and flash this app onto the NUCLEO-F411RE connected to the BOOSTXL-CC1125. Use a second compatible radio as the peer. Match carrier, 1200 baud, 2-GFSK, approximately 4 kHz deviation, bandwidth, and NRZI convention.
+2. Generate a complete 110-byte FX.25 stream:
+
+   ```sh
+   python3 tools/fx25_paste.py encode "hello" > /tmp/fx25.txt
+   ```
+
+   Copy only the 220-character hex line (not the comment).
+3. Open the STM32 UART console at 115200 8N1. Enter `tx_raw ` followed by the hex line and press Enter. `tx_raw` sends exactly those bytes; it does not add FX.25 or AX.25 framing.
+4. On the receiving firmware, enter `rx_raw` before transmission. It captures the most recent 2048 bytes in memory and prints them as `RAW RX ... HEX=...` when you enter `stop`, so UART logging does not interrupt reception. Start capture before transmission; raw mode has no tag hunt or framing to recover byte alignment if capture begins mid-stream.
+5. Save the `RAW RX` lines to `capture.txt` and decode them:
+
+   ```sh
+   python3 tools/fx25_paste.py decode capture.txt
+   ```
+
+   The script joins the `HEX=` chunks, checks the tag and RS codeword, recovers the AX.25 UI frame, and validates its FCS.
+
+**SmartRF Studio with an external serial host (advanced):**
+
+1. Use a SmartRF-supported CC1125 evaluation setup that exposes the synchronous serial pins (TI documents TrxEB P7 pin 8/GPIO0 for serial data and P7 pin 4/GPIO2 for serial clock). A BOOSTXL-CC1125 plugged into the STM32 remains controlled by this firmware; SmartRF Studio cannot also own that radio over the same MCU connection.
+2. In the Device Control Panel, select a matching 2-GFSK RF configuration: 869.225 MHz, 1200 symbols/s, about 4 kHz deviation and 15.625 kHz RX bandwidth. Apply the settings, then do not start Packet TX or Packet RX.
+3. In Register View, stop/idle the radio and configure synchronous serial mode as described in CC112x User's Guide section 8.7.1: `PKT_CFG2.PKT_FORMAT=1`, clear `MDMCFG1.FIFO_EN` and `MDMCFG0.TRANSPARENT_MODE_EN`, set `SYNC_CFG0.SYNC_MODE=0`, and set `PREAMBLE_CFG1.NUM_PREAMBLE=0`. Set the serial clock and data GPIO functions for the direction you need. TX also requires `SERIAL_STATUS.IOC_SYNC_PINS_EN=1`; RX requires it clear. The register field names and values are device-specific; compare with `Cc1125::configureSynchronousSerial()`, `startSerialTransmit()`, and `startSerialReceive()` in this repository.
+4. For TX, connect an external MCU/FPGA bit source to the serial data input and ground, issue `STX` from the Device Control Panel's RF Device Commands, and have the external host supply each generated stream bit in the CC1125's serial clock timing. For RX, set the radio to `SRX`, capture the serial data and clock pins with an external MCU/logic analyzer, and stop with `SIDLE`. Do not expect Packet RX to show the captured stream.
+5. Transfer complete bytes between the external host and `fx25_paste.py`. The host must serialize each byte LSB-first and apply/reverse the same NRZI convention used by this firmware (`0` toggles, `1` holds). Then run the decode command on a complete 110-byte recovered FX.25 frame. SmartRF Studio controls the CC1125 and RF settings; the external host performs byte streaming and NRZI handling.
+
+This is not a copy/paste operation inside SmartRF Studio. For a simple paste workflow, use the STM32 `tx_raw` / `rx_raw` commands described above. Exact connector availability varies by evaluation board; TI documents the [SmartRF serial-mode pin connections](https://software-dl.ti.com/lprf/smartrftm_studio/docs/help/html/devicecontrol.html) and [CC112x synchronous-serial timing](https://www.ti.com/lit/ug/swru295e/swru295e.pdf).
 
 The FX.25 frame and FEC implementation follows the [FX.25 draft specification](https://eindhoven.space/wp-content/uploads/2022/12/fx-25_01_06.pdf). The CC1125 synchronous serial mode setup follows the [TI CC112x User's Guide, section 8.7.1](https://www.ti.com/lit/ug/swru295e/swru295e.pdf).
+
+## GNU Radio test peer
+
+`tools/fx25_paste.py` generates or decodes the exact bytes used by the firmware and needs only Python (no GNU Radio):
+
+```sh
+python3 tools/fx25_paste.py encode "hello"
+python3 tools/fx25_paste.py decode capture.txt
+```
+
+`tools/fx25_gnuradio.py` also has codec-only commands, as well as GNU Radio TX/RX modes:
+
+```sh
+python3 tools/fx25_gnuradio.py encode "hello" -o frame.bin
+python3 tools/fx25_gnuradio.py decode frame.bin
+```
+
+With GNU Radio and gr-iio installed, it sends and receives GFSK using an ADALM-Pluto:
+
+```sh
+python3 tools/fx25_gnuradio.py tx "hello" --uri ip:192.168.2.1
+python3 tools/fx25_gnuradio.py rx --uri ip:192.168.2.1 --output received.bin
+```
+
+Defaults are 869.225 MHz, 1200 baud, 4 kHz deviation, 576 ksample/s, and `ip:192.168.2.1`. Set `--uri`, `--frequency`, `--sample-rate`, `--baud`, `--deviation`, `--bandwidth`, `--rx-gain`, and `--attenuation` for the Pluto and RF profile in use. This exchanges the raw FX.25 bitstream with NRZI plus GFSK; it does not add AX.25 over-the-air framing beyond the frame generated by the codec. Use RF settings that match the STM32/CC1125 and comply with local spectrum rules. RX writes length-prefixed payload records to the `.bin` output.
+
+To monitor the Pluto transmission with an RTL-SDR, install GNU Radio, gr-osmosdr, and RTL-SDR support, then run this receive-only monitor in another terminal before transmitting:
+
+```sh
+python3 tools/fx25_rtlsdr_monitor.py --output rtl_received.bin
+python3 tools/fx25_gnuradio.py tx "hello" --uri ip:192.168.2.1
+```
+
+The monitor uses the same FX.25-64 codec and writes recovered payloads to a length-prefixed binary file. RTL-SDR is receive-only; it is used here to check whether the Pluto signal can be demodulated and decoded independently of the CC1125 receiver. Its default 576 ksample/s rate matches the Pluto TX flow’s samples-per-symbol setting. Set `--frequency`, `--sample-rate`, `--baud`, `--deviation`, `--gain`, or `--ppm` to match the RF setup.
 
 ## UART console
 
@@ -53,6 +121,7 @@ status
 tx 00010203040506070809
 send19
 rx
+rx_raw
 stop
 pong
 ping 10
@@ -63,7 +132,7 @@ power 38
 temp
 ```
 
-`tx` takes 1..33 bytes of contiguous hexadecimal application data. `rx` continuously receives FX.25 frames and prints the recovered AX.25 information field. `pong` listens and echoes valid payloads. `ping N` sends numbered payloads and waits up to three seconds for an identical reply. `stop` returns the radio to IDLE. `status` reports direct serial TX/RX counts and rejected FX.25 blocks. TX completion confirms only that the local radio finished transmitting.
+`tx` takes 1..33 bytes of contiguous hexadecimal application data and creates FX.25/AX.25 framing. `rx` receives FX.25 frames and prints the recovered AX.25 information field. `tx_raw` accepts 1..120 bytes of hex and transmits them without FX.25/AX.25 processing; `rx_raw` prints the NRZI-decoded serial stream as hex chunks without tag search, FEC, or frame validation. Raw RX begins byte packing when the command is entered, so start it before the signal and stop it after the bytes you want. `pong` listens and echoes valid FX.25 payloads. `ping N` sends numbered payloads and waits up to three seconds for an identical reply. `stop` returns the radio to IDLE. `status` reports direct serial TX/RX counts and rejected FX.25 blocks. TX completion confirms only that the local radio finished transmitting.
 
 ## Driver and application split
 

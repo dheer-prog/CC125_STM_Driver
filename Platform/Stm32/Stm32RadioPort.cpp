@@ -2,12 +2,13 @@
 extern "C" void Error_Handler(void);
 namespace {
 SPI_HandleTypeDef radioSpi{};
-enum class SerialDirection : uint8_t { Stopped, Tx, Rx };
+enum class SerialDirection : uint8_t { Stopped, Tx, Rx, ClockTest };
 volatile SerialDirection serialDirection=SerialDirection::Stopped;
 const uint8_t* serialTxBytes=nullptr;
 volatile uint32_t serialTxBits=0,serialTxIndex=0;
 volatile bool serialTxDone=false;
 volatile bool serialTxLevel=true; // NRZI mark state: one holds level, zero toggles it
+volatile uint32_t serialClockTestRisingEdges=0;
 constexpr uint16_t SerialRxRingSize=2048;
 volatile uint8_t serialRxRing[SerialRxRingSize]{};
 volatile uint16_t serialRxHead=0,serialRxTail=0;
@@ -71,6 +72,8 @@ extern "C" void HAL_GPIO_EXTI_Callback(uint16_t pin) {
                 serialRxRing[serialRxHead]=HAL_GPIO_ReadPin(GPIOA,GPIO_PIN_0)==GPIO_PIN_SET;
                 __DMB();serialRxHead=next;
             }
+        } else if(serialDirection==SerialDirection::ClockTest && rising) {
+            ++serialClockTestRisingEdges;
         }
     }
 }
@@ -97,6 +100,19 @@ extern "C" bool radio_serial_take_rx_bit(uint8_t* bit) {
     *bit=serialRxRing[serialRxTail];
     __DMB();serialRxTail=uint16_t((serialRxTail+1)%SerialRxRingSize);
     return true;
+}
+extern "C" void radio_serial_begin_clock_test(void) {
+    const auto mask=__get_PRIMASK();__disable_irq();
+    serialClockTestRisingEdges=0;
+    EXTI->PR=GPIO_PIN_1;
+    serialDirection=SerialDirection::ClockTest;
+    if(!mask) __enable_irq();
+}
+extern "C" uint32_t radio_serial_clock_test_edges(void) {
+    const auto mask=__get_PRIMASK();__disable_irq();
+    const uint32_t edges=serialClockTestRisingEdges;
+    if(!mask) __enable_irq();
+    return edges;
 }
 extern "C" void radio_serial_stop(void) {
     const auto mask=__get_PRIMASK();__disable_irq();
